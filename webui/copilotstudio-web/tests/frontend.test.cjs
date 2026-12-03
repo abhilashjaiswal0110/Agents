@@ -15,13 +15,15 @@ class Element {
   appendChild(child) { this.children.push(child); return child; }
   remove() { this.removed = true; }
   get options() { return this.children; }
+  setAttribute(name, value) { this[name] = value; }
+  querySelectorAll() { return this.children.filter(child => child.tag === "button"); }
   set value(value) { this._value = String(value); }
   get value() { return this._value; }
   set textContent(value) { this.text = value; this.children = []; }
   get textContent() { return this.text || ""; }
 }
 
-async function setup() {
+async function setup(fetchSession = async () => ({ ok: true, json: async () => ({ signedIn: false }) })) {
   const elements = Object.fromEntries(["log", "text", "form", "signin", "who", "app", "agent"].map(
     id => [id, new Element()]
   ));
@@ -34,7 +36,7 @@ async function setup() {
   };
   const context = vm.createContext({
     document, URL, TextDecoder, window: { open() {} }, location: {},
-    fetch: async () => ({ json: async () => ({ signedIn: false }) }),
+    fetch: fetchSession,
   });
   const html = fs.readFileSync(path.join(__dirname, "..", "app", "static", "index.html"), "utf8");
   vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
@@ -64,16 +66,49 @@ test("multi-select card inputs retain and submit selected values", async () => {
   const { context } = await setup();
   let submitted;
   const card = context.renderCard({
-    body: [{ type: "Input.ChoiceSet", id: "choices", isMultiSelect: true, value: "a,c",
+    body: [{ type: "Input.ChoiceSet", id: "choices", label: "Choose", isMultiSelect: true, value: "a,c",
       choices: [{ value: "a", title: "A" }, { value: "b", title: "B" }, { value: "c", title: "C" }] }],
     actions: [{ type: "Action.Submit", title: "Submit" }],
   }, data => { submitted = data; });
   assert.equal(card.children[0].multiple, true);
+  assert.equal(card.children[0]["aria-label"], "Choose");
   assert.equal(card.children[0].children[0].selected, true);
   assert.equal(card.children[0].children[1].selected, false);
   assert.equal(card.children[0].children[2].selected, true);
   await card.children[1].children[0].onclick();
   assert.equal(submitted.choices, "a,c");
+});
+
+test("stale card outcomes do not show warnings in the new chat", async () => {
+  const { context, elements } = await setup();
+  let resolve;
+  const card = context.renderCard({ actions: [{ type: "Action.Submit", title: "Submit" }] },
+    () => new Promise(done => { resolve = done; }));
+  const pending = card.children[0].children[0].onclick();
+  vm.runInContext("chatGeneration++", context);
+  resolve("uncertain");
+  await pending;
+  assert.equal(elements.log.children.length, 0);
+});
+
+test("suggested actions stay disabled unless safely rejected", async () => {
+  const { context, elements } = await setup();
+  let resolve;
+  context.fetch = () => new Promise(done => { resolve = done; });
+  context.addBot({ suggestedActions: [{ type: "imBack", title: "Yes", value: "approve" }] });
+  const button = elements.log.children[0].children[0].children[0];
+  const pending = button.onclick();
+  assert.equal(button.disabled, true);
+  resolve({ ok: false, status: 422, json: async () => ({ detail: "Invalid" }) });
+  await pending;
+  assert.equal(button.disabled, false);
+});
+
+test("initialization failure shows a retry option", async () => {
+  const { elements } = await setup(async () => ({ ok: false }));
+  assert.equal(elements.signin.hidden, false);
+  assert.match(elements.signin.children[0].textContent, /retry/);
+  assert.equal(elements.signin.children[1].textContent, "Reload");
 });
 
 test("only rejected card submissions can be retried", async () => {

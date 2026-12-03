@@ -4,10 +4,14 @@ Flow: browser -> this backend (session cookie) -> CopilotClient -> Copilot Studi
 The user signs in with Entra ID (authorization code flow); the backend holds the
 tokens and never exposes them to the browser.
 """
+import asyncio
 import json
 import logging
 import os
 import secrets
+import threading
+import time
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import msal
@@ -31,7 +35,23 @@ logger = logging.getLogger("copilotstudio-web")
 settings = Settings.from_env()
 POWER_PLATFORM_SCOPES = ["https://api.powerplatform.com/.default"]
 
-app = FastAPI(title="Copilot Studio Web UI")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    async def cleanup():
+        while True:
+            await asyncio.sleep(60)
+            _prune_sessions()
+
+    task = asyncio.create_task(cleanup())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="Copilot Studio Web UI", lifespan=lifespan)
 app.add_middleware(
     SessionMiddleware,
     secret_key=settings.session_secret,
@@ -43,10 +63,45 @@ app.add_middleware(
 # Per-session server-side state (use Redis or similar when running multiple instances).
 TOKEN_CACHES: dict[str, msal.SerializableTokenCache] = {}
 CONVERSATION_OWNERS: dict[str, tuple[str, str]] = {}  # conversation id -> (session id, agent schema)
+SESSION_LAST_SEEN: dict[str, float] = {}
+SESSION_TTL = 8 * 3600
+MAX_SESSIONS = 1000
+MAX_CONVERSATIONS = 5000
+STATE_LOCK = threading.RLock()
+
+
+def _remove_session(sid: str) -> None:
+    with STATE_LOCK:
+        SESSION_LAST_SEEN.pop(sid, None)
+        TOKEN_CACHES.pop(sid, None)
+        for conv_id in [c for c, owner in CONVERSATION_OWNERS.items() if owner[0] == sid]:
+            CONVERSATION_OWNERS.pop(conv_id, None)
+
+
+def _prune_sessions() -> None:
+    now = time.monotonic()
+    with STATE_LOCK:
+        for sid, last_seen in list(SESSION_LAST_SEEN.items()):
+            if now - last_seen >= SESSION_TTL:
+                _remove_session(sid)
+
+
+def _touch_session(sid: str) -> bool:
+    now = time.monotonic()
+    with STATE_LOCK:
+        last_seen = SESSION_LAST_SEEN.get(sid)
+        if last_seen is None or now - last_seen >= SESSION_TTL:
+            _remove_session(sid)
+            return False
+        SESSION_LAST_SEEN[sid] = now
+        return True
 
 
 def _msal_app(sid: str) -> msal.ConfidentialClientApplication:
-    cache = TOKEN_CACHES.setdefault(sid, msal.SerializableTokenCache())
+    with STATE_LOCK:
+        if not _touch_session(sid):
+            raise HTTPException(status_code=401, detail="Session expired, sign in again")
+        cache = TOKEN_CACHES.setdefault(sid, msal.SerializableTokenCache())
     return msal.ConfidentialClientApplication(
         settings.client_id,
         authority=f"https://login.microsoftonline.com/{settings.tenant_id}",
@@ -57,8 +112,13 @@ def _msal_app(sid: str) -> msal.ConfidentialClientApplication:
 
 def _sid(request: Request) -> str:
     sid = request.session.get("sid")
-    if not sid:
-        sid = secrets.token_urlsafe(16)
+    if not sid or not _touch_session(sid):
+        _prune_sessions()
+        with STATE_LOCK:
+            if len(SESSION_LAST_SEEN) >= MAX_SESSIONS:
+                raise HTTPException(status_code=503, detail="Too many active sessions")
+            sid = secrets.token_urlsafe(16)
+            SESSION_LAST_SEEN[sid] = time.monotonic()
         request.session["sid"] = sid
     return sid
 
@@ -94,7 +154,8 @@ def _client(token: str, schema_name: str) -> CopilotClient:
 
 def _owned_schema(request: Request, conversation_id: str) -> str:
     """Return the agent a conversation belongs to, enforcing per-session ownership."""
-    owner = CONVERSATION_OWNERS.get(conversation_id)
+    with STATE_LOCK:
+        owner = CONVERSATION_OWNERS.get(conversation_id)
     if not owner or owner[0] != request.session.get("sid"):
         raise HTTPException(status_code=403, detail="Unknown conversation")
     return owner[1]
@@ -201,9 +262,8 @@ def callback(request: Request):
 
 def _clear_session(request: Request):
     sid = request.session.get("sid")
-    TOKEN_CACHES.pop(sid, None)
-    for conv_id in [c for c, owner in CONVERSATION_OWNERS.items() if owner[0] == sid]:
-        CONVERSATION_OWNERS.pop(conv_id, None)
+    if sid:
+        _remove_session(sid)
     request.session.clear()
 
 
@@ -250,7 +310,14 @@ async def start_chat(request: Request, body: StartChat | None = None):
         raise HTTPException(status_code=502, detail="The agent call failed.") from None
     if not conversation_id:
         raise HTTPException(status_code=502, detail="Agent did not start a conversation")
-    CONVERSATION_OWNERS[conversation_id] = (request.session["sid"], schema_name)
+    with STATE_LOCK:
+        sid = request.session["sid"]
+        if not _touch_session(sid):
+            request.session.clear()
+            raise HTTPException(status_code=401, detail="Session expired, sign in again")
+        if len(CONVERSATION_OWNERS) >= MAX_CONVERSATIONS:
+            raise HTTPException(status_code=503, detail="Too many active conversations")
+        CONVERSATION_OWNERS[conversation_id] = (sid, schema_name)
     return {"conversationId": conversation_id, "messages": messages}
 
 

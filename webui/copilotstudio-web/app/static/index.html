@@ -103,6 +103,7 @@
           }
           case "Input.ChoiceSet": {
             const s = document.createElement("select");
+            if (el.label) s.setAttribute("aria-label", el.label);
             s.multiple = !!el.isMultiSelect;
             const selected = String(el.value ?? "").split(",");
             (el.choices || []).forEach(c => {
@@ -133,11 +134,13 @@
         const b = document.createElement("button"); b.type = "button"; b.textContent = a.title || a.type;
         if (a.style === "positive") b.className = "primary";
         b.onclick = async () => {
+          const generation = chatGeneration;
           if (a.type === "Action.OpenUrl") { openLink(a.url); return; }
           const data = Object.assign({}, a.data || {});
           Object.entries(inputs).forEach(([k, get]) => data[k] = get());
           buttons.forEach(x => x.disabled = true);
           const outcome = await onSubmit(data, a.title);
+          if (generation !== chatGeneration) return;
           if (outcome === "rejected") buttons.forEach(x => x.disabled = false);
           if (outcome === "uncertain") {
             addPlain("Submission status is unknown. Reload the page to start a new conversation before continuing.", "bot");
@@ -162,10 +165,20 @@
           if (!["imBack", "postBack", "messageBack", "openUrl"].includes(s.type)) return;
           if (["imBack", "postBack", "openUrl"].includes(s.type) && typeof s.value !== "string") return;
           const b = document.createElement("button"); b.type = "button"; b.textContent = s.title;
-          b.onclick = () => {
+          b.onclick = async () => {
             if (s.type === "openUrl") openLink(s.value);
-            else if (s.type === "messageBack") act(s.value ?? null, s.displayText || s.title, s.text);
-            else send(s.value, s.title);
+            else {
+              const generation = chatGeneration;
+              chips.querySelectorAll("button").forEach(button => button.disabled = true);
+              const outcome = s.type === "messageBack"
+                ? await act(s.value ?? null, s.displayText || s.title, s.text)
+                : await send(s.value, s.title);
+              if (generation !== chatGeneration) return;
+              if (outcome === "rejected") chips.querySelectorAll("button").forEach(button => button.disabled = false);
+              if (outcome === "uncertain") {
+                addPlain("Submission status is unknown. Reload the page to start a new conversation before continuing.", "bot");
+              }
+            }
           };
           chips.appendChild(b);
         });
@@ -220,7 +233,7 @@
 
     async function send(text, display = text) {
       addPlain(display, "user");
-      await stream("/api/chat/message", { conversationId, text });
+      return await stream("/api/chat/message", { conversationId, text });
     }
     async function act(value, title, text = null) {
       if (title) addPlain(title, "user");
@@ -235,20 +248,36 @@
       await send(text);
     };
 
-    (async () => {
-      const me = await (await fetch("/api/me")).json();
-      if (!me.signedIn) { document.getElementById("signin").hidden = false; return; }
-      const who = document.getElementById("who");
-      who.textContent = me.name + " · ";
-      const out = document.createElement("a");
-      out.href = "/auth/logout"; out.textContent = "Sign out";
-      who.appendChild(out);
-      document.getElementById("app").hidden = false;
-      const picker = document.getElementById("agent");
-      picker.hidden = !me.hasM365Agent;
-      picker.onchange = () => startConversation(picker.value);
-      await startConversation(picker.value);
-    })();
+    async function initialize() {
+      try {
+        const response = await fetch("/api/me");
+        if (!response.ok) throw new Error("Unable to load session.");
+        const me = await response.json();
+        if (!me.signedIn) { document.getElementById("signin").hidden = false; return; }
+        const who = document.getElementById("who");
+        who.textContent = me.name + " · ";
+        const out = document.createElement("a");
+        out.href = "/auth/logout"; out.textContent = "Sign out";
+        who.appendChild(out);
+        document.getElementById("app").hidden = false;
+        const picker = document.getElementById("agent");
+        picker.hidden = !me.hasM365Agent;
+        picker.onchange = () => startConversation(picker.value);
+        await startConversation(picker.value);
+      } catch {
+        const signin = document.getElementById("signin");
+        signin.hidden = false;
+        signin.textContent = "";
+        const message = document.createElement("p");
+        message.textContent = "Unable to load session. Reload the page to retry.";
+        const retry = document.createElement("button");
+        retry.textContent = "Reload";
+        retry.onclick = () => location.reload();
+        signin.appendChild(message);
+        signin.appendChild(retry);
+      }
+    }
+    initialize();
 
     async function startConversation(agent) {
       const generation = ++chatGeneration;

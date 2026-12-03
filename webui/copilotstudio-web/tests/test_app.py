@@ -24,6 +24,11 @@ with patch.dict(os.environ, test_environment, clear=True):
 
 
 class AppTests(unittest.TestCase):
+    def setUp(self):
+        main.TOKEN_CACHES.clear()
+        main.CONVERSATION_OWNERS.clear()
+        main.SESSION_LAST_SEEN.clear()
+
     def test_redirect_uri_is_required(self):
         with patch.dict(os.environ, test_environment, clear=True):
             del os.environ["REDIRECT_URI"]
@@ -102,6 +107,40 @@ class AppTests(unittest.TestCase):
         self.assertEqual(request.session, {})
         self.assertNotIn("expired", main.TOKEN_CACHES)
         self.assertNotIn("expired-conversation", main.CONVERSATION_OWNERS)
+
+    def test_idle_sessions_expire_with_conversations(self):
+        main.SESSION_LAST_SEEN["expired"] = 1
+        main.SESSION_LAST_SEEN["active"] = 100
+        main.TOKEN_CACHES["expired"] = Mock()
+        main.CONVERSATION_OWNERS["old"] = ("expired", "agent")
+        main.CONVERSATION_OWNERS["new"] = ("active", "agent")
+        with patch.object(main, "SESSION_TTL", 50), patch.object(main.time, "monotonic", return_value=100):
+            main._prune_sessions()
+        self.assertNotIn("expired", main.SESSION_LAST_SEEN)
+        self.assertNotIn("expired", main.TOKEN_CACHES)
+        self.assertNotIn("old", main.CONVERSATION_OWNERS)
+        self.assertIn("new", main.CONVERSATION_OWNERS)
+
+    def test_new_sessions_are_bounded(self):
+        main.SESSION_LAST_SEEN["active"] = main.time.monotonic()
+        with patch.object(main, "MAX_SESSIONS", 1):
+            with self.assertRaises(HTTPException) as error:
+                main._sid(SimpleNamespace(session={}))
+        self.assertEqual(error.exception.status_code, 503)
+
+    def test_new_conversations_are_bounded(self):
+        main.SESSION_LAST_SEEN["active"] = main.time.monotonic()
+        main.CONVERSATION_OWNERS["existing"] = ("active", "agent")
+        async def started(_):
+            yield SimpleNamespace(type="event", conversation=SimpleNamespace(id="new"))
+        request = SimpleNamespace(session={"sid": "active"})
+        with patch.object(main, "_access_token", return_value="token"), \
+             patch.object(main, "_client", return_value=SimpleNamespace(start_conversation=started)), \
+             patch.object(main, "_dump"), patch.object(main, "MAX_CONVERSATIONS", 1):
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(main.start_chat(request))
+        self.assertEqual(error.exception.status_code, 503)
+        self.assertNotIn("new", main.CONVERSATION_OWNERS)
 
     def test_chat_token_acquisition_runs_off_event_loop(self):
         loop_thread = threading.get_ident()
