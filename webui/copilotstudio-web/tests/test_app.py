@@ -28,6 +28,8 @@ class AppTests(unittest.TestCase):
         main.TOKEN_CACHES.clear()
         main.CONVERSATION_OWNERS.clear()
         main.SESSION_LAST_SEEN.clear()
+        main.PENDING_SIGN_INS.clear()
+        main.LOGIN_ATTEMPTS.clear()
 
     def test_redirect_uri_is_required(self):
         with patch.dict(os.environ, test_environment, clear=True):
@@ -38,7 +40,8 @@ class AppTests(unittest.TestCase):
     def test_login_uses_configured_redirect_not_request_host(self):
         msal_app = Mock()
         msal_app.initiate_auth_code_flow.return_value = {"auth_uri": "https://login.example"}
-        request = SimpleNamespace(session={}, headers={"host": "untrusted.example"})
+        request = SimpleNamespace(session={}, headers={"host": "untrusted.example"},
+                                  client=SimpleNamespace(host="127.0.0.1"))
         with patch.object(main, "_msal_app", return_value=msal_app):
             main.login(request)
         self.assertEqual(
@@ -49,7 +52,8 @@ class AppTests(unittest.TestCase):
     def test_login_rotates_existing_session_and_conversations(self):
         main.TOKEN_CACHES["old"] = Mock()
         main.CONVERSATION_OWNERS["old-conversation"] = ("old", "agent")
-        request = SimpleNamespace(session={"sid": "old", "signed_in": True})
+        request = SimpleNamespace(session={"sid": "old", "signed_in": True},
+                                  client=SimpleNamespace(host="127.0.0.1"))
         msal_app = Mock()
         msal_app.initiate_auth_code_flow.return_value = {"auth_uri": "https://login.example"}
         with patch.object(main, "_msal_app", return_value=msal_app):
@@ -63,6 +67,7 @@ class AppTests(unittest.TestCase):
         msal_app = Mock()
         msal_app.acquire_token_by_auth_code_flow.return_value = {"id_token_claims": {"name": "New"}}
         msal_app.get_accounts.return_value = [{"home_account_id": "new"}]
+        main.PENDING_SIGN_INS["new-session"] = main.time.monotonic()
         request = SimpleNamespace(session={"sid": "new-session", "auth_flow": {"state": "test"}}, query_params={})
         with patch.object(main, "_msal_app", return_value=msal_app):
             main.callback(request)
@@ -122,11 +127,51 @@ class AppTests(unittest.TestCase):
         self.assertIn("new", main.CONVERSATION_OWNERS)
 
     def test_new_sessions_are_bounded(self):
-        main.SESSION_LAST_SEEN["active"] = main.time.monotonic()
-        with patch.object(main, "MAX_SESSIONS", 1):
+        main.PENDING_SIGN_INS["pending"] = main.time.monotonic()
+        with patch.object(main, "MAX_PENDING_SIGN_INS", 1):
             with self.assertRaises(HTTPException) as error:
                 main._sid(SimpleNamespace(session={}))
         self.assertEqual(error.exception.status_code, 503)
+
+    def test_pending_sign_ins_do_not_consume_authenticated_capacity(self):
+        main.PENDING_SIGN_INS["pending"] = main.time.monotonic()
+        with patch.object(main, "MAX_SESSIONS", 1), patch.object(main, "MAX_PENDING_SIGN_INS", 2):
+            sid = main._sid(SimpleNamespace(session={}))
+        self.assertIn(sid, main.PENDING_SIGN_INS)
+        self.assertEqual(len(main.SESSION_LAST_SEEN), 0)
+
+    def test_pending_sign_in_expires_and_clears_cache(self):
+        main.PENDING_SIGN_INS["pending"] = 1
+        main.TOKEN_CACHES["pending"] = Mock()
+        with patch.object(main, "PENDING_TTL", 10), patch.object(main.time, "monotonic", return_value=11):
+            main._prune_sessions()
+        self.assertNotIn("pending", main.PENDING_SIGN_INS)
+        self.assertNotIn("pending", main.TOKEN_CACHES)
+
+    def test_login_rate_limit_expires(self):
+        request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+        with patch.object(main, "MAX_LOGIN_ATTEMPTS", 2), patch.object(main.time, "monotonic", return_value=1):
+            main._limit_login(request)
+            main._limit_login(request)
+            with self.assertRaises(HTTPException) as error:
+                main._limit_login(request)
+        self.assertEqual(error.exception.status_code, 429)
+        with patch.object(main.time, "monotonic", return_value=1 + main.LOGIN_WINDOW):
+            main._limit_login(request)
+
+    def test_callback_rejects_full_authenticated_pool(self):
+        msal_app = Mock()
+        msal_app.acquire_token_by_auth_code_flow.return_value = {}
+        msal_app.get_accounts.return_value = [{"home_account_id": "new"}]
+        main.PENDING_SIGN_INS["pending"] = main.time.monotonic()
+        main.SESSION_LAST_SEEN["active"] = main.time.monotonic()
+        request = SimpleNamespace(session={"sid": "pending", "auth_flow": {"state": "test"}}, query_params={})
+        with patch.object(main, "_msal_app", return_value=msal_app), patch.object(main, "MAX_SESSIONS", 1):
+            with self.assertRaises(HTTPException) as error:
+                main.callback(request)
+        self.assertEqual(error.exception.status_code, 503)
+        self.assertNotIn("pending", main.PENDING_SIGN_INS)
+        self.assertIn("active", main.SESSION_LAST_SEEN)
 
     def test_new_conversations_are_bounded(self):
         main.SESSION_LAST_SEEN["active"] = main.time.monotonic()

@@ -28,6 +28,9 @@ Run the local tests with `python -m unittest discover -s tests` and
 - Serve over HTTPS and set `COOKIE_SECURE=true`.
 - Session and conversation state is in-memory, expires after eight hours of inactivity,
   and is capped per process; use a shared store (e.g. Redis) for multiple instances.
+- Pending sign-ins have a separate five-minute limit and per-client rate limit. Configure
+  trusted proxy addresses correctly and use a shared edge rate limiter in production;
+  the in-process limit alone does not prevent distributed denial of service.
 - Conversations are bound to the signing-in session; do not share them across users.
 - Card rendering supports a subset of Adaptive Card elements and submit/open-URL actions.
   If a submission's outcome is unknown, reload to start a new conversation rather than

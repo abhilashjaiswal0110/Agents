@@ -11,6 +11,7 @@ import os
 import secrets
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -64,15 +65,23 @@ app.add_middleware(
 TOKEN_CACHES: dict[str, msal.SerializableTokenCache] = {}
 CONVERSATION_OWNERS: dict[str, tuple[str, str]] = {}  # conversation id -> (session id, agent schema)
 SESSION_LAST_SEEN: dict[str, float] = {}
+PENDING_SIGN_INS: dict[str, float] = {}
+LOGIN_ATTEMPTS: dict[str, deque[float]] = {}
 SESSION_TTL = 8 * 3600
+PENDING_TTL = 5 * 60
 MAX_SESSIONS = 1000
+MAX_PENDING_SIGN_INS = 100
 MAX_CONVERSATIONS = 5000
+LOGIN_WINDOW = 60
+MAX_LOGIN_ATTEMPTS = 5
+MAX_TRACKED_CLIENTS = 2000
 STATE_LOCK = threading.RLock()
 
 
 def _remove_session(sid: str) -> None:
     with STATE_LOCK:
         SESSION_LAST_SEEN.pop(sid, None)
+        PENDING_SIGN_INS.pop(sid, None)
         TOKEN_CACHES.pop(sid, None)
         for conv_id in [c for c, owner in CONVERSATION_OWNERS.items() if owner[0] == sid]:
             CONVERSATION_OWNERS.pop(conv_id, None)
@@ -84,11 +93,41 @@ def _prune_sessions() -> None:
         for sid, last_seen in list(SESSION_LAST_SEEN.items()):
             if now - last_seen >= SESSION_TTL:
                 _remove_session(sid)
+        for sid, created in list(PENDING_SIGN_INS.items()):
+            if now - created >= PENDING_TTL:
+                _remove_session(sid)
+
+
+def _limit_login(request: Request) -> None:
+    if not request.client or not request.client.host:
+        raise HTTPException(status_code=400, detail="Client address unavailable")
+    now = time.monotonic()
+    with STATE_LOCK:
+        for host, attempts in list(LOGIN_ATTEMPTS.items()):
+            while attempts and now - attempts[0] >= LOGIN_WINDOW:
+                attempts.popleft()
+            if not attempts:
+                del LOGIN_ATTEMPTS[host]
+        host = request.client.host
+        if host not in LOGIN_ATTEMPTS:
+            if len(LOGIN_ATTEMPTS) >= MAX_TRACKED_CLIENTS:
+                raise HTTPException(status_code=429, detail="Too many sign-in requests")
+            LOGIN_ATTEMPTS[host] = deque()
+        attempts = LOGIN_ATTEMPTS[host]
+        if len(attempts) >= MAX_LOGIN_ATTEMPTS:
+            raise HTTPException(status_code=429, detail="Too many sign-in requests")
+        attempts.append(now)
 
 
 def _touch_session(sid: str) -> bool:
     now = time.monotonic()
     with STATE_LOCK:
+        pending = PENDING_SIGN_INS.get(sid)
+        if pending is not None:
+            if now - pending >= PENDING_TTL:
+                _remove_session(sid)
+                return False
+            return True
         last_seen = SESSION_LAST_SEEN.get(sid)
         if last_seen is None or now - last_seen >= SESSION_TTL:
             _remove_session(sid)
@@ -115,10 +154,10 @@ def _sid(request: Request) -> str:
     if not sid or not _touch_session(sid):
         _prune_sessions()
         with STATE_LOCK:
-            if len(SESSION_LAST_SEEN) >= MAX_SESSIONS:
-                raise HTTPException(status_code=503, detail="Too many active sessions")
+            if len(PENDING_SIGN_INS) >= MAX_PENDING_SIGN_INS:
+                raise HTTPException(status_code=503, detail="Too many pending sign-ins")
             sid = secrets.token_urlsafe(16)
-            SESSION_LAST_SEEN[sid] = time.monotonic()
+            PENDING_SIGN_INS[sid] = time.monotonic()
         request.session["sid"] = sid
     return sid
 
@@ -222,6 +261,7 @@ async def _turn_events(client: CopilotClient, activity_stream):
 
 @app.get("/auth/login")
 def login(request: Request):
+    _limit_login(request)
     _clear_session(request)
     sid = _sid(request)
     flow = _msal_app(sid).initiate_auth_code_flow(
@@ -253,6 +293,15 @@ def callback(request: Request):
     if len(accounts) != 1 or not accounts[0].get("home_account_id"):
         _clear_session(request)
         raise HTTPException(status_code=401, detail="Sign-in failed")
+    with STATE_LOCK:
+        if sid not in PENDING_SIGN_INS or not _touch_session(sid):
+            _clear_session(request)
+            raise HTTPException(status_code=401, detail="Sign-in expired")
+        if len(SESSION_LAST_SEEN) >= MAX_SESSIONS:
+            _clear_session(request)
+            raise HTTPException(status_code=503, detail="Too many active sessions")
+        PENDING_SIGN_INS.pop(sid)
+        SESSION_LAST_SEEN[sid] = time.monotonic()
     claims = result.get("id_token_claims", {})
     request.session["account_id"] = accounts[0]["home_account_id"]
     request.session["signed_in"] = True
