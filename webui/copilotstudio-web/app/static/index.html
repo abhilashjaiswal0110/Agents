@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Copilot Studio Agent</title>
+  <style>
+    [hidden] { display: none !important; }
+    body { font-family: Segoe UI, sans-serif; margin: 0; background: #f3f2f1; }
+    header { background: #0f6cbd; color: #fff; padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; }
+    header a { color: #fff; }
+    main { max-width: 760px; margin: 20px auto; background: #fff; border-radius: 8px; display: flex; flex-direction: column; height: 75vh; box-shadow: 0 1px 4px #0003; }
+    #log { flex: 1; overflow-y: auto; padding: 16px; }
+    .msg { margin: 8px 0; padding: 8px 12px; border-radius: 8px; max-width: 80%; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .user { background: #0f6cbd; color: #fff; margin-left: auto; }
+    .bot { background: #e8ebfa; }
+    .typing { color: #666; font-style: italic; background: transparent; }
+    .chips button, .card button { margin: 4px 4px 0 0; border: 1px solid #0f6cbd; background: #fff; color: #0f6cbd; border-radius: 12px; padding: 2px 10px; cursor: pointer; }
+    .card { background: #fff; border: 1px solid #c8c6c4; border-radius: 6px; padding: 10px; margin-top: 6px; white-space: normal; }
+    .card .row { display: flex; gap: 12px; }
+    .card .row > div { flex: 1; }
+    .card input, .card select { width: 100%; box-sizing: border-box; padding: 6px; margin: 4px 0; }
+    .card button.primary { background: #0f6cbd; color: #fff; border-radius: 4px; padding: 5px 14px; }
+    .card button:disabled, .chips button:disabled { opacity: .5; cursor: default; }
+    form { display: flex; border-top: 1px solid #ddd; }
+    input#text { flex: 1; padding: 14px; border: 0; font-size: 15px; outline: none; }
+    button.send { border: 0; background: #0f6cbd; color: #fff; padding: 0 22px; cursor: pointer; }
+    button.send:disabled { background: #8aa; }
+    #signin { text-align: center; padding: 60px; height: auto; }
+  </style>
+</head>
+<body>
+  <header><strong>Copilot Studio Agent</strong><span><select id="agent" hidden title="Choose which agent to talk to"><option value="main">Main agent</option><option value="m365">Microsoft 365 actions (calendar, mail, Teams)</option></select> <span id="who"></span></span></header>
+  <main id="app" hidden>
+    <div id="log"></div>
+    <form id="form"><input id="text" autocomplete="off" placeholder="Starting conversation..." disabled /><button class="send" disabled>Send</button></form>
+  </main>
+  <main id="signin" hidden><p>Sign in to chat with the agent.</p><a href="/auth/login"><button class="send" style="padding:10px 24px">Sign in</button></a></main>
+  <script>
+    const log = document.getElementById("log");
+    const input = document.getElementById("text");
+    const sendBtn = document.querySelector("#form button");
+    let conversationId = null;
+
+    function setBusy(busy) {
+      input.disabled = busy || !conversationId;
+      sendBtn.disabled = busy || !conversationId;
+      input.placeholder = conversationId ? "Type a message" : "Starting conversation...";
+    }
+
+    // Minimal markdown: **bold** only; everything else is inserted as text.
+    function renderText(el, text) {
+      text.split(/(\*\*[^*]+\*\*)/g).forEach(part => {
+        if (/^\*\*[^*]+\*\*$/.test(part)) {
+          const b = document.createElement("strong"); b.textContent = part.slice(2, -2); el.appendChild(b);
+        } else el.appendChild(document.createTextNode(part));
+      });
+    }
+
+    function errorText(e) {
+      if (typeof e === "string") return e;
+      if (Array.isArray(e)) return e.map(errorText).join("; ");
+      return e && (e.msg || e.message || e.detail) ? errorText(e.msg || e.message || e.detail) : JSON.stringify(e);
+    }
+
+    // Renders the common Adaptive Card elements; unsupported elements are skipped.
+    function renderCard(card, onSubmit) {
+      const root = document.createElement("div");
+      root.className = "card";
+      const inputs = {};
+      const buttons = [];
+      const build = (el, parent) => {
+        switch (el.type) {
+          case "TextBlock": {
+            const d = document.createElement("div"); renderText(d, el.text || "");
+            if (el.weight === "Bolder") d.style.fontWeight = "600";
+            if (el.size === "Large" || el.size === "ExtraLarge") d.style.fontSize = "18px";
+            parent.appendChild(d); break;
+          }
+          case "FactSet": (el.facts || []).forEach(f => {
+            const d = document.createElement("div");
+            const t = document.createElement("strong"); t.textContent = f.title + " ";
+            d.appendChild(t); d.appendChild(document.createTextNode(f.value)); parent.appendChild(d);
+          }); break;
+          case "Container": { const d = document.createElement("div"); (el.items || []).forEach(i => build(i, d)); parent.appendChild(d); break; }
+          case "ColumnSet": { const r = document.createElement("div"); r.className = "row";
+            (el.columns || []).forEach(c => { const col = document.createElement("div"); (c.items || []).forEach(i => build(i, col)); r.appendChild(col); });
+            parent.appendChild(r); break; }
+          case "Input.Text": case "Input.Number": case "Input.Date": {
+            const i = document.createElement("input"); i.placeholder = el.placeholder || el.label || "";
+            i.value = el.value || ""; inputs[el.id] = () => i.value; parent.appendChild(i); break;
+          }
+          case "Input.ChoiceSet": {
+            const s = document.createElement("select");
+            (el.choices || []).forEach(c => { const o = document.createElement("option"); o.value = c.value; o.textContent = c.title; s.appendChild(o); });
+            if (el.value) s.value = el.value; inputs[el.id] = () => s.value; parent.appendChild(s); break;
+          }
+          case "Input.Toggle": {
+            const i = document.createElement("input"); i.type = "checkbox"; i.style.width = "auto";
+            inputs[el.id] = () => i.checked ? (el.valueOn || "true") : (el.valueOff || "false");
+            const l = document.createElement("label"); l.appendChild(i); l.appendChild(document.createTextNode(" " + (el.title || "")));
+            parent.appendChild(l); break;
+          }
+          default: break;
+        }
+      };
+      (card.body || []).forEach(el => build(el, root));
+      const actions = document.createElement("div");
+      (card.actions || []).forEach(a => {
+        const b = document.createElement("button"); b.type = "button"; b.textContent = a.title || a.type;
+        if (a.style === "positive") b.className = "primary";
+        b.onclick = () => {
+          if (a.type === "Action.OpenUrl") { window.open(a.url, "_blank", "noopener"); return; }
+          const data = Object.assign({}, a.data || {});
+          Object.entries(inputs).forEach(([k, get]) => data[k] = get());
+          buttons.forEach(x => x.disabled = true);
+          onSubmit(data, a.title);
+        };
+        buttons.push(b); actions.appendChild(b);
+      });
+      root.appendChild(actions);
+      return root;
+    }
+
+    function addBot(m) {
+      const div = document.createElement("div");
+      div.className = "msg bot";
+      if (m.text) renderText(div, m.text);
+      (m.cards || []).forEach(c => {
+        if (/adaptive/i.test(c.contentType)) div.appendChild(renderCard(c.content, (data, title) => act(data, title)));
+      });
+      if ((m.suggestedActions || []).length) {
+        const chips = document.createElement("div"); chips.className = "chips";
+        m.suggestedActions.forEach(s => {
+          const b = document.createElement("button"); b.type = "button"; b.textContent = s; b.onclick = () => send(s);
+          chips.appendChild(b);
+        });
+        div.appendChild(chips);
+      }
+      log.appendChild(div);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    function addPlain(text, cls) {
+      const div = document.createElement("div"); div.className = "msg " + cls; div.textContent = text;
+      log.appendChild(div); log.scrollTop = log.scrollHeight; return div;
+    }
+
+    // Reads the NDJSON stream so cards/approvals show up while the agent is still working.
+    async function stream(path, body) {
+      const typing = addPlain("Agent is working...", "typing");
+      try {
+        const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        if (res.status === 401) { location.href = "/auth/login"; return; }
+        if (!res.ok) throw new Error(errorText((await res.json()).detail || res.statusText));
+        const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+            if (!line) continue;
+            const ev = JSON.parse(line);
+            if (ev.type === "message") addBot(ev);
+            else if (ev.type === "error") addPlain(ev.text, "bot");
+            else if (ev.type === "ended") addPlain("Conversation ended.", "bot");
+          }
+        }
+      } catch (e) { addPlain("Error: " + errorText(e), "bot"); }
+      typing.remove();
+    }
+
+    async function send(text) {
+      addPlain(text, "user");
+      await stream("/api/chat/message", { conversationId, text });
+    }
+    async function act(value, title) {
+      if (title) addPlain(title, "user");
+      await stream("/api/chat/action", { conversationId, value });
+    }
+
+    document.getElementById("form").onsubmit = async e => {
+      e.preventDefault();
+      const text = input.value.trim();
+      if (!text || !conversationId) return;
+      input.value = "";
+      await send(text);
+    };
+
+    (async () => {
+      const me = await (await fetch("/api/me")).json();
+      if (!me.signedIn) { document.getElementById("signin").hidden = false; return; }
+      const who = document.getElementById("who");
+      who.textContent = me.name + " · ";
+      const out = document.createElement("a");
+      out.href = "/auth/logout"; out.textContent = "Sign out";
+      who.appendChild(out);
+      document.getElementById("app").hidden = false;
+      const picker = document.getElementById("agent");
+      picker.hidden = !me.hasM365Agent;
+      picker.onchange = () => startConversation(picker.value);
+      await startConversation(picker.value);
+    })();
+
+    async function startConversation(agent) {
+      conversationId = null;
+      log.textContent = "";
+      setBusy(true);
+      try {
+        const res = await fetch("/api/chat/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ agent }) });
+        if (res.status === 401) { location.href = "/auth/login"; return; }
+        if (!res.ok) throw new Error(errorText((await res.json()).detail || res.statusText));
+        const r = await res.json();
+        conversationId = r.conversationId;
+        r.messages.forEach(addBot);
+      } catch (e) { addPlain("Error: " + errorText(e), "bot"); }
+      setBusy(false);
+    }
+  </script>
+</body>
+</html>
