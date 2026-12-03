@@ -21,7 +21,8 @@ uvicorn app.main:app --reload --port 8000
 Open http://localhost:8000. Set `REDIRECT_URI` to the exact registered callback URL
 when using a public tunnel or another host; it is never derived from request headers.
 
-Run the local tests with `python -m unittest discover -s tests`.
+Run the local tests with `python -m unittest discover -s tests` and
+`node --test tests/frontend.test.cjs` (Node.js is needed only for the frontend tests).
 
 ## Production notes
 - Serve over HTTPS and set `COOKIE_SECURE=true`.

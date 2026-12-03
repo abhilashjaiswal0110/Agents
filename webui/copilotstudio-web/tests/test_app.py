@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from fastapi import HTTPException
+
 
 test_environment = {
     "TENANT_ID": "test",
@@ -37,6 +39,69 @@ class AppTests(unittest.TestCase):
             msal_app.initiate_auth_code_flow.call_args.kwargs["redirect_uri"],
             "https://app.example/auth/callback",
         )
+
+    def test_login_rotates_existing_session_and_conversations(self):
+        main.TOKEN_CACHES["old"] = Mock()
+        main.CONVERSATION_OWNERS["old-conversation"] = ("old", "agent")
+        request = SimpleNamespace(session={"sid": "old", "signed_in": True})
+        msal_app = Mock()
+        msal_app.initiate_auth_code_flow.return_value = {"auth_uri": "https://login.example"}
+        with patch.object(main, "_msal_app", return_value=msal_app):
+            main.login(request)
+        self.assertNotEqual(request.session["sid"], "old")
+        self.assertNotIn("old", main.TOKEN_CACHES)
+        self.assertNotIn("old-conversation", main.CONVERSATION_OWNERS)
+        self.assertNotIn("signed_in", request.session)
+
+    def test_callback_binds_token_to_authenticated_account(self):
+        msal_app = Mock()
+        msal_app.acquire_token_by_auth_code_flow.return_value = {"id_token_claims": {"name": "New"}}
+        msal_app.get_accounts.return_value = [{"home_account_id": "new"}]
+        request = SimpleNamespace(session={"sid": "new-session", "auth_flow": {"state": "test"}}, query_params={})
+        with patch.object(main, "_msal_app", return_value=msal_app):
+            main.callback(request)
+            msal_app.get_accounts.return_value = [
+                {"home_account_id": "old"}, {"home_account_id": "new"}
+            ]
+            msal_app.acquire_token_silent.return_value = {"access_token": "new-token"}
+            self.assertEqual(main._access_token(request), "new-token")
+        self.assertEqual(msal_app.acquire_token_silent.call_args.kwargs["account"]["home_account_id"], "new")
+
+    def test_callback_rejects_ambiguous_accounts(self):
+        msal_app = Mock()
+        msal_app.acquire_token_by_auth_code_flow.return_value = {}
+        msal_app.get_accounts.return_value = [{"home_account_id": "one"}, {"home_account_id": "two"}]
+        request = SimpleNamespace(session={"sid": "ambiguous", "auth_flow": {"state": "test"}}, query_params={})
+        with patch.object(main, "_msal_app", return_value=msal_app):
+            with self.assertRaises(HTTPException):
+                main.callback(request)
+        self.assertEqual(request.session, {})
+
+    def test_suggested_action_preserves_payload(self):
+        action = SimpleNamespace(title="Yes", type="imBack", value="approve", text=None, display_text=None)
+        activity = SimpleNamespace(
+            type="message", suggested_actions=SimpleNamespace(actions=[action]), attachments=[], text=""
+        )
+        with patch.object(main, "_dump"):
+            result = main._serialize(activity)
+        self.assertEqual(result["suggestedActions"][0]["value"], "approve")
+        self.assertEqual(result["suggestedActions"][0]["type"], "imBack")
+
+    def test_start_failure_is_sanitized(self):
+        async def broken_start(_):
+            raise RuntimeError("private data")
+            yield
+
+        request = SimpleNamespace(session={"sid": "test"})
+        client = SimpleNamespace(start_conversation=broken_start)
+        with patch.object(main, "_access_token", return_value="token"), \
+             patch.object(main, "_client", return_value=client), \
+             self.assertLogs(main.logger, level="ERROR") as logs:
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(main.start_chat(request))
+        self.assertEqual(error.exception.status_code, 502)
+        self.assertEqual(error.exception.detail, "The agent call failed.")
+        self.assertNotIn("private data", "\n".join(logs.output))
 
     def test_non_message_activity_is_not_logged(self):
         activity = SimpleNamespace(type="event", text="private data")

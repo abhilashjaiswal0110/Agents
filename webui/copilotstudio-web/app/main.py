@@ -64,10 +64,11 @@ def _sid(request: Request) -> str:
 
 def _access_token(request: Request) -> str:
     sid = request.session.get("sid")
-    if not sid or not request.session.get("signed_in"):
+    account_id = request.session.get("account_id")
+    if not sid or not account_id or not request.session.get("signed_in"):
         raise HTTPException(status_code=401, detail="Not signed in")
     msal_app = _msal_app(sid)
-    accounts = msal_app.get_accounts()
+    accounts = [a for a in msal_app.get_accounts() if a.get("home_account_id") == account_id]
     result = (
         msal_app.acquire_token_silent(POWER_PLATFORM_SCOPES, account=accounts[0])
         if accounts
@@ -114,7 +115,11 @@ def _serialize(activity) -> dict | None:
         return None
     suggestions = []
     if activity.suggested_actions:
-        suggestions = [a.title for a in activity.suggested_actions.actions or []]
+        suggestions = [
+            {"title": a.title, "type": a.type, "value": a.value,
+             "text": a.text, "displayText": a.display_text}
+            for a in activity.suggested_actions.actions or []
+        ]
     cards = []
     for att in activity.attachments or []:
         content = att.content
@@ -122,7 +127,7 @@ def _serialize(activity) -> dict | None:
             content = content.model_dump(mode="json", by_alias=True, exclude_none=True)
         if isinstance(content, dict):
             cards.append({"contentType": att.content_type, "content": content})
-    if not (activity.text or cards):
+    if not (activity.text or cards or suggestions):
         return None
     return {
         "type": "message",
@@ -155,6 +160,7 @@ async def _turn_events(client: CopilotClient, activity_stream):
 
 @app.get("/auth/login")
 def login(request: Request):
+    _clear_session(request)
     sid = _sid(request)
     flow = _msal_app(sid).initiate_auth_code_flow(
         POWER_PLATFORM_SCOPES, redirect_uri=settings.redirect_uri
@@ -169,25 +175,35 @@ def callback(request: Request):
     sid = request.session.get("sid")
     if not flow or not sid:
         raise HTTPException(status_code=400, detail="No sign-in in progress")
-    result = _msal_app(sid).acquire_token_by_auth_code_flow(
+    msal_app = _msal_app(sid)
+    result = msal_app.acquire_token_by_auth_code_flow(
         flow, dict(request.query_params)
     )
     if "error" in result:
         logger.warning("Sign-in failed: %s", result.get("error"))
         raise HTTPException(status_code=401, detail="Sign-in failed")
+    accounts = msal_app.get_accounts()
+    if len(accounts) != 1 or not accounts[0].get("home_account_id"):
+        _clear_session(request)
+        raise HTTPException(status_code=401, detail="Sign-in failed")
     claims = result.get("id_token_claims", {})
+    request.session["account_id"] = accounts[0]["home_account_id"]
     request.session["signed_in"] = True
     request.session["name"] = claims.get("name") or claims.get("preferred_username", "")
     return RedirectResponse("/")
 
 
-@app.get("/auth/logout")
-def logout(request: Request):
+def _clear_session(request: Request):
     sid = request.session.get("sid")
     TOKEN_CACHES.pop(sid, None)
     for conv_id in [c for c, owner in CONVERSATION_OWNERS.items() if owner[0] == sid]:
         CONVERSATION_OWNERS.pop(conv_id, None)
     request.session.clear()
+
+
+@app.get("/auth/logout")
+def logout(request: Request):
+    _clear_session(request)
     return RedirectResponse("/")
 
 
@@ -214,14 +230,18 @@ async def start_chat(request: Request, body: StartChat | None = None):
         schema_name = settings.m365_schema_name
     else:
         schema_name = settings.schema_name
-    client = _client(token, schema_name)
     messages, conversation_id = [], None
-    async for activity in client.start_conversation(True):
-        conversation_id = conversation_id or (
-            activity.conversation.id if activity.conversation else None
-        )
-        if (m := _serialize(activity)) and (m["text"] or m["cards"]):
-            messages.append(m)
+    try:
+        client = _client(token, schema_name)
+        async for activity in client.start_conversation(True):
+            conversation_id = conversation_id or (
+                activity.conversation.id if activity.conversation else None
+            )
+            if m := _serialize(activity):
+                messages.append(m)
+    except Exception as exc:
+        logger.error("Agent conversation start failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="The agent call failed.") from None
     if not conversation_id:
         raise HTTPException(status_code=502, detail="Agent did not start a conversation")
     CONVERSATION_OWNERS[conversation_id] = (request.session["sid"], schema_name)
@@ -244,7 +264,7 @@ async def send_message(body: ChatMessage, request: Request):
 
 class CardAction(BaseModel):
     conversationId: str
-    value: dict
+    value: object
     text: str | None = None
 
 

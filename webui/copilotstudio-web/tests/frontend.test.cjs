@@ -1,0 +1,126 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+class Element {
+  constructor(tag = "div") {
+    this.tag = tag;
+    this.children = [];
+    this.style = {};
+    this.value = "";
+    this.checked = false;
+  }
+  appendChild(child) { this.children.push(child); return child; }
+  remove() { this.removed = true; }
+  set value(value) { this._value = String(value); }
+  get value() { return this._value; }
+  set textContent(value) { this.text = value; this.children = []; }
+  get textContent() { return this.text || ""; }
+}
+
+async function setup() {
+  const elements = Object.fromEntries(["log", "text", "form", "signin", "who", "app", "agent"].map(
+    id => [id, new Element()]
+  ));
+  const send = new Element("button");
+  const document = {
+    getElementById: id => elements[id],
+    querySelector: () => send,
+    createElement: tag => new Element(tag),
+    createTextNode: text => ({ textContent: text }),
+  };
+  const context = vm.createContext({
+    document, URL, TextDecoder, window: { open() {} }, location: {},
+    fetch: async () => ({ json: async () => ({ signedIn: false }) }),
+  });
+  const html = fs.readFileSync(path.join(__dirname, "..", "app", "static", "index.html"), "utf8");
+  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
+  await new Promise(resolve => setImmediate(resolve));
+  return { context, elements };
+}
+
+test("card defaults and unsupported actions are handled safely", async () => {
+  const { context } = await setup();
+  const submissions = [];
+  const card = context.renderCard({
+    body: [
+      { type: "Input.Number", id: "count", value: 0 },
+      { type: "Input.Toggle", id: "enabled", value: "yes", valueOn: "yes", valueOff: "no" },
+    ],
+    actions: [{ type: "Action.ShowCard" }, { type: "Action.Submit", title: "Submit" }],
+  }, data => submissions.push(data));
+  assert.equal(card.children[0].value, "0");
+  assert.equal(card.children[1].children[0].checked, true);
+  assert.equal(card.children[2].children.length, 1);
+  card.children[2].children[0].onclick();
+  assert.equal(submissions[0].count, "0");
+  assert.equal(submissions[0].enabled, "yes");
+});
+
+test("suggested action sends its value rather than its title", async () => {
+  const { context, elements } = await setup();
+  let sent;
+  context.fetch = async (url, options) => {
+    sent = JSON.parse(options.body);
+    return { ok: true, body: { getReader: () => ({ read: async () => ({ done: true }) }) } };
+  };
+  vm.runInContext('conversationId = "conversation"', context);
+  context.addBot({ suggestedActions: [{ type: "imBack", title: "Yes", value: "approve" }] });
+  elements.log.children[0].children[0].children[0].onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.text, "approve");
+});
+
+test("messageBack preserves its text and value; links reject unsafe schemes", async () => {
+  const { context, elements } = await setup();
+  let sent;
+  const opened = [];
+  context.window.open = url => opened.push(url);
+  context.fetch = async (url, options) => {
+    sent = JSON.parse(options.body);
+    return { ok: true, body: { getReader: () => ({ read: async () => ({ done: true }) }) } };
+  };
+  context.addBot({ suggestedActions: [
+    { type: "messageBack", title: "Approve", text: "proceed", value: { decision: "yes" } },
+    { type: "openUrl", title: "Unsafe", value: "javascript:alert(1)" },
+    { type: "openUrl", title: "Safe", value: "https://example.com/" },
+  ] });
+  const buttons = elements.log.children[0].children[0].children;
+  buttons[0].onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.text, "proceed");
+  assert.equal(sent.value.decision, "yes");
+  buttons[1].onclick();
+  buttons[2].onclick();
+  assert.deepEqual(opened, ["https://example.com/"]);
+});
+
+test("later agent selection wins over a stale start response", async () => {
+  const { context } = await setup();
+  const requests = [];
+  context.fetch = () => new Promise(resolve => requests.push(resolve));
+  const first = context.startConversation("main");
+  const second = context.startConversation("m365");
+  requests[1]({ ok: true, json: async () => ({ conversationId: "new", messages: [] }) });
+  await second;
+  requests[0]({ ok: true, json: async () => ({ conversationId: "old", messages: [] }) });
+  await first;
+  assert.equal(vm.runInContext("conversationId", context), "new");
+});
+
+test("old streams cannot append messages after an agent switch", async () => {
+  const { context, elements } = await setup();
+  let finishRead;
+  context.fetch = async () => ({
+    ok: true,
+    body: { getReader: () => ({ read: () => new Promise(resolve => { finishRead = resolve; }) }) },
+  });
+  const pending = context.stream("/api/chat/message", {});
+  await new Promise(resolve => setImmediate(resolve));
+  vm.runInContext("chatGeneration++", context);
+  finishRead({ done: false, value: new TextEncoder().encode('{"type":"message","text":"old"}\n') });
+  await pending;
+  assert.equal(elements.log.children.some(item => item.className === "msg bot"), false);
+});

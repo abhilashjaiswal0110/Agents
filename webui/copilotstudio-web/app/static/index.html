@@ -41,6 +41,7 @@
     const input = document.getElementById("text");
     const sendBtn = document.querySelector("#form button");
     let conversationId = null;
+    let chatGeneration = 0;
 
     function setBusy(busy) {
       input.disabled = busy || !conversationId;
@@ -61,6 +62,16 @@
       if (typeof e === "string") return e;
       if (Array.isArray(e)) return e.map(errorText).join("; ");
       return e && (e.msg || e.message || e.detail) ? errorText(e.msg || e.message || e.detail) : JSON.stringify(e);
+    }
+
+    function openLink(value) {
+      try {
+        const url = new URL(value);
+        if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error();
+        window.open(url.href, "_blank", "noopener");
+      } catch {
+        addPlain("Unsupported link.", "bot");
+      }
     }
 
     // Renders the common Adaptive Card elements; unsupported elements are skipped.
@@ -88,7 +99,7 @@
             parent.appendChild(r); break; }
           case "Input.Text": case "Input.Number": case "Input.Date": {
             const i = document.createElement("input"); i.placeholder = el.placeholder || el.label || "";
-            i.value = el.value || ""; inputs[el.id] = () => i.value; parent.appendChild(i); break;
+            i.value = el.value ?? ""; inputs[el.id] = () => i.value; parent.appendChild(i); break;
           }
           case "Input.ChoiceSet": {
             const s = document.createElement("select");
@@ -97,7 +108,8 @@
           }
           case "Input.Toggle": {
             const i = document.createElement("input"); i.type = "checkbox"; i.style.width = "auto";
-            inputs[el.id] = () => i.checked ? (el.valueOn || "true") : (el.valueOff || "false");
+            i.checked = el.value === (el.valueOn ?? "true");
+            inputs[el.id] = () => i.checked ? (el.valueOn ?? "true") : (el.valueOff ?? "false");
             const l = document.createElement("label"); l.appendChild(i); l.appendChild(document.createTextNode(" " + (el.title || "")));
             parent.appendChild(l); break;
           }
@@ -107,10 +119,11 @@
       (card.body || []).forEach(el => build(el, root));
       const actions = document.createElement("div");
       (card.actions || []).forEach(a => {
+        if (!["Action.OpenUrl", "Action.Submit"].includes(a.type)) return;
         const b = document.createElement("button"); b.type = "button"; b.textContent = a.title || a.type;
         if (a.style === "positive") b.className = "primary";
         b.onclick = () => {
-          if (a.type === "Action.OpenUrl") { window.open(a.url, "_blank", "noopener"); return; }
+          if (a.type === "Action.OpenUrl") { openLink(a.url); return; }
           const data = Object.assign({}, a.data || {});
           Object.entries(inputs).forEach(([k, get]) => data[k] = get());
           buttons.forEach(x => x.disabled = true);
@@ -132,7 +145,14 @@
       if ((m.suggestedActions || []).length) {
         const chips = document.createElement("div"); chips.className = "chips";
         m.suggestedActions.forEach(s => {
-          const b = document.createElement("button"); b.type = "button"; b.textContent = s; b.onclick = () => send(s);
+          if (!["imBack", "postBack", "messageBack", "openUrl"].includes(s.type)) return;
+          if (["imBack", "postBack", "openUrl"].includes(s.type) && typeof s.value !== "string") return;
+          const b = document.createElement("button"); b.type = "button"; b.textContent = s.title;
+          b.onclick = () => {
+            if (s.type === "openUrl") openLink(s.value);
+            else if (s.type === "messageBack") act(s.value ?? null, s.displayText || s.title, s.text);
+            else send(s.value, s.title);
+          };
           chips.appendChild(b);
         });
         div.appendChild(chips);
@@ -148,14 +168,17 @@
 
     // Reads the NDJSON stream so cards/approvals show up while the agent is still working.
     async function stream(path, body) {
+      const generation = chatGeneration;
       const typing = addPlain("Agent is working...", "typing");
       try {
         const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        if (generation !== chatGeneration) return;
         if (res.status === 401) { location.href = "/auth/login"; return; }
         if (!res.ok) throw new Error(errorText((await res.json()).detail || res.statusText));
         const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = "";
         for (;;) {
           const { value, done } = await reader.read();
+          if (generation !== chatGeneration) return;
           if (done) break;
           buf += dec.decode(value, { stream: true });
           let nl;
@@ -168,17 +191,18 @@
             else if (ev.type === "ended") addPlain("Conversation ended.", "bot");
           }
         }
-      } catch (e) { addPlain("Error: " + errorText(e), "bot"); }
-      typing.remove();
+      } catch (e) {
+        if (generation === chatGeneration) addPlain("Error: " + errorText(e), "bot");
+      } finally { typing.remove(); }
     }
 
-    async function send(text) {
-      addPlain(text, "user");
+    async function send(text, display = text) {
+      addPlain(display, "user");
       await stream("/api/chat/message", { conversationId, text });
     }
-    async function act(value, title) {
+    async function act(value, title, text = null) {
       if (title) addPlain(title, "user");
-      await stream("/api/chat/action", { conversationId, value });
+      await stream("/api/chat/action", { conversationId, value, text });
     }
 
     document.getElementById("form").onsubmit = async e => {
@@ -205,18 +229,24 @@
     })();
 
     async function startConversation(agent) {
+      const generation = ++chatGeneration;
       conversationId = null;
       log.textContent = "";
       setBusy(true);
       try {
         const res = await fetch("/api/chat/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ agent }) });
+        if (generation !== chatGeneration) return;
         if (res.status === 401) { location.href = "/auth/login"; return; }
         if (!res.ok) throw new Error(errorText((await res.json()).detail || res.statusText));
         const r = await res.json();
+        if (generation !== chatGeneration) return;
         conversationId = r.conversationId;
         r.messages.forEach(addBot);
-      } catch (e) { addPlain("Error: " + errorText(e), "bot"); }
-      setBusy(false);
+      } catch (e) {
+        if (generation === chatGeneration) addPlain("Error: " + errorText(e), "bot");
+      } finally {
+        if (generation === chatGeneration) setBusy(false);
+      }
     }
   </script>
 </body>
