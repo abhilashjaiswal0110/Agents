@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Stre
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.concurrency import run_in_threadpool
 
 from microsoft_agents.activity import Activity, ActivityTypes, ConversationAccount
 from microsoft_agents.copilotstudio.client import ConnectionSettings, CopilotClient
@@ -75,7 +76,7 @@ def _access_token(request: Request) -> str:
         else None
     )
     if not result or "access_token" not in result:
-        request.session.clear()
+        _clear_session(request)
         raise HTTPException(status_code=401, detail="Session expired, sign in again")
     return result["access_token"]
 
@@ -176,11 +177,16 @@ def callback(request: Request):
     if not flow or not sid:
         raise HTTPException(status_code=400, detail="No sign-in in progress")
     msal_app = _msal_app(sid)
-    result = msal_app.acquire_token_by_auth_code_flow(
-        flow, dict(request.query_params)
-    )
+    try:
+        result = msal_app.acquire_token_by_auth_code_flow(
+            flow, dict(request.query_params)
+        )
+    except ValueError:
+        _clear_session(request)
+        raise HTTPException(status_code=400, detail="Invalid sign-in response") from None
     if "error" in result:
         logger.warning("Sign-in failed: %s", result.get("error"))
+        _clear_session(request)
         raise HTTPException(status_code=401, detail="Sign-in failed")
     accounts = msal_app.get_accounts()
     if len(accounts) != 1 or not accounts[0].get("home_account_id"):
@@ -224,7 +230,7 @@ class StartChat(BaseModel):
 
 @app.post("/api/chat/start")
 async def start_chat(request: Request, body: StartChat | None = None):
-    token = _access_token(request)
+    token = await run_in_threadpool(_access_token, request)
     agent = body.agent if body else "main"
     if agent == "m365" and settings.m365_schema_name:
         schema_name = settings.m365_schema_name
@@ -255,7 +261,7 @@ class ChatMessage(BaseModel):
 
 @app.post("/api/chat/message")
 async def send_message(body: ChatMessage, request: Request):
-    token = _access_token(request)
+    token = await run_in_threadpool(_access_token, request)
     client = _client(token, _owned_schema(request, body.conversationId))
     return _ndjson(
         _turn_events(client, client.ask_question(body.text, body.conversationId))
@@ -271,7 +277,7 @@ class CardAction(BaseModel):
 @app.post("/api/chat/action")
 async def card_action(body: CardAction, request: Request):
     """Submit an Adaptive Card action (e.g. a tool approval) back to the agent."""
-    token = _access_token(request)
+    token = await run_in_threadpool(_access_token, request)
     client = _client(token, _owned_schema(request, body.conversationId))
     activity = Activity(
         type="message",

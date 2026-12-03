@@ -14,6 +14,7 @@ class Element {
   }
   appendChild(child) { this.children.push(child); return child; }
   remove() { this.removed = true; }
+  get options() { return this.children; }
   set value(value) { this._value = String(value); }
   get value() { return this._value; }
   set textContent(value) { this.text = value; this.children = []; }
@@ -57,6 +58,51 @@ test("card defaults and unsupported actions are handled safely", async () => {
   card.children[2].children[0].onclick();
   assert.equal(submissions[0].count, "0");
   assert.equal(submissions[0].enabled, "yes");
+});
+
+test("multi-select card inputs retain and submit selected values", async () => {
+  const { context } = await setup();
+  let submitted;
+  const card = context.renderCard({
+    body: [{ type: "Input.ChoiceSet", id: "choices", isMultiSelect: true, value: "a,c",
+      choices: [{ value: "a", title: "A" }, { value: "b", title: "B" }, { value: "c", title: "C" }] }],
+    actions: [{ type: "Action.Submit", title: "Submit" }],
+  }, data => { submitted = data; });
+  assert.equal(card.children[0].multiple, true);
+  assert.equal(card.children[0].children[0].selected, true);
+  assert.equal(card.children[0].children[1].selected, false);
+  assert.equal(card.children[0].children[2].selected, true);
+  await card.children[1].children[0].onclick();
+  assert.equal(submitted.choices, "a,c");
+});
+
+test("only rejected card submissions can be retried", async () => {
+  const { context, elements } = await setup();
+  let outcome = "rejected";
+  const card = context.renderCard({ actions: [{ type: "Action.Submit", title: "Submit" }] },
+    async () => outcome);
+  const button = card.children[0].children[0];
+  await button.onclick();
+  assert.equal(button.disabled, false);
+  outcome = "uncertain";
+  await button.onclick();
+  assert.equal(button.disabled, true);
+  assert.match(elements.log.children[0].textContent, /status is unknown/);
+});
+
+test("stream distinguishes rejected and uncertain submission outcomes", async () => {
+  const { context } = await setup();
+  context.fetch = async () => ({ ok: false, status: 422, json: async () => ({ detail: "Invalid" }) });
+  assert.equal(await context.stream("/api/chat/action", {}), "rejected");
+  context.fetch = async () => ({ ok: false, status: 502, json: async () => ({ detail: "Failed" }) });
+  assert.equal(await context.stream("/api/chat/action", {}), "uncertain");
+  let first = true;
+  context.fetch = async () => ({ ok: true, body: { getReader: () => ({ read: async () => {
+    if (!first) return { done: true };
+    first = false;
+    return { done: false, value: new TextEncoder().encode('{"type":"error","text":"Failed"}\n{"type":"done"}\n') };
+  } }) } });
+  assert.equal(await context.stream("/api/chat/action", {}), "uncertain");
 });
 
 test("suggested action sends its value rather than its title", async () => {

@@ -23,7 +23,7 @@
     .card button.primary { background: #0f6cbd; color: #fff; border-radius: 4px; padding: 5px 14px; }
     .card button:disabled, .chips button:disabled { opacity: .5; cursor: default; }
     form { display: flex; border-top: 1px solid #ddd; }
-    input#text { flex: 1; padding: 14px; border: 0; font-size: 15px; outline: none; }
+    input#text { flex: 1; padding: 14px; border: 0; font-size: 15px; }
     button.send { border: 0; background: #0f6cbd; color: #fff; padding: 0 22px; cursor: pointer; }
     button.send:disabled { background: #8aa; }
     #signin { text-align: center; padding: 60px; height: auto; }
@@ -32,7 +32,7 @@
 <body>
   <header><strong>Copilot Studio Agent</strong><span><select id="agent" hidden title="Choose which agent to talk to"><option value="main">Main agent</option><option value="m365">Microsoft 365 actions (calendar, mail, Teams)</option></select> <span id="who"></span></span></header>
   <main id="app" hidden>
-    <div id="log"></div>
+    <div id="log" role="log" aria-live="polite"></div>
     <form id="form"><input id="text" autocomplete="off" placeholder="Starting conversation..." disabled /><button class="send" disabled>Send</button></form>
   </main>
   <main id="signin" hidden><p>Sign in to chat with the agent.</p><a href="/auth/login"><button class="send" style="padding:10px 24px">Sign in</button></a></main>
@@ -103,8 +103,18 @@
           }
           case "Input.ChoiceSet": {
             const s = document.createElement("select");
-            (el.choices || []).forEach(c => { const o = document.createElement("option"); o.value = c.value; o.textContent = c.title; s.appendChild(o); });
-            if (el.value) s.value = el.value; inputs[el.id] = () => s.value; parent.appendChild(s); break;
+            s.multiple = !!el.isMultiSelect;
+            const selected = String(el.value ?? "").split(",");
+            (el.choices || []).forEach(c => {
+              const o = document.createElement("option"); o.value = c.value; o.textContent = c.title;
+              if (s.multiple) o.selected = selected.includes(String(c.value));
+              s.appendChild(o);
+            });
+            if (!s.multiple && el.value != null) s.value = el.value;
+            inputs[el.id] = () => s.multiple
+              ? Array.from(s.options).filter(o => o.selected).map(o => o.value).join(",")
+              : s.value;
+            parent.appendChild(s); break;
           }
           case "Input.Toggle": {
             const i = document.createElement("input"); i.type = "checkbox"; i.style.width = "auto";
@@ -122,12 +132,16 @@
         if (!["Action.OpenUrl", "Action.Submit"].includes(a.type)) return;
         const b = document.createElement("button"); b.type = "button"; b.textContent = a.title || a.type;
         if (a.style === "positive") b.className = "primary";
-        b.onclick = () => {
+        b.onclick = async () => {
           if (a.type === "Action.OpenUrl") { openLink(a.url); return; }
           const data = Object.assign({}, a.data || {});
           Object.entries(inputs).forEach(([k, get]) => data[k] = get());
           buttons.forEach(x => x.disabled = true);
-          onSubmit(data, a.title);
+          const outcome = await onSubmit(data, a.title);
+          if (outcome === "rejected") buttons.forEach(x => x.disabled = false);
+          if (outcome === "uncertain") {
+            addPlain("Submission status is unknown. Reload the page to start a new conversation before continuing.", "bot");
+          }
         };
         buttons.push(b); actions.appendChild(b);
       });
@@ -174,8 +188,13 @@
         const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
         if (generation !== chatGeneration) return;
         if (res.status === 401) { location.href = "/auth/login"; return; }
-        if (!res.ok) throw new Error(errorText((await res.json()).detail || res.statusText));
+        if (!res.ok) {
+          const detail = errorText((await res.json()).detail || res.statusText);
+          if (generation === chatGeneration) addPlain("Error: " + detail, "bot");
+          return [400, 403, 404, 422].includes(res.status) ? "rejected" : "uncertain";
+        }
         const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = "";
+        let completed = false, failed = false;
         for (;;) {
           const { value, done } = await reader.read();
           if (generation !== chatGeneration) return;
@@ -187,12 +206,15 @@
             if (!line) continue;
             const ev = JSON.parse(line);
             if (ev.type === "message") addBot(ev);
-            else if (ev.type === "error") addPlain(ev.text, "bot");
+            else if (ev.type === "error") { failed = true; addPlain(ev.text, "bot"); }
             else if (ev.type === "ended") addPlain("Conversation ended.", "bot");
+            else if (ev.type === "done") completed = true;
           }
         }
+        return completed && !failed ? "complete" : "uncertain";
       } catch (e) {
         if (generation === chatGeneration) addPlain("Error: " + errorText(e), "bot");
+        return "uncertain";
       } finally { typing.remove(); }
     }
 
@@ -202,7 +224,7 @@
     }
     async function act(value, title, text = null) {
       if (title) addPlain(title, "user");
-      await stream("/api/chat/action", { conversationId, value, text });
+      return await stream("/api/chat/action", { conversationId, value, text });
     }
 
     document.getElementById("form").onsubmit = async e => {

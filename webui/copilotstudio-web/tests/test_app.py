@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -76,6 +77,48 @@ class AppTests(unittest.TestCase):
             with self.assertRaises(HTTPException):
                 main.callback(request)
         self.assertEqual(request.session, {})
+
+    def test_callback_rejects_invalid_auth_response_without_details(self):
+        msal_app = Mock()
+        msal_app.acquire_token_by_auth_code_flow.side_effect = ValueError("private data")
+        request = SimpleNamespace(session={"sid": "bad", "auth_flow": {"state": "test"}}, query_params={})
+        with patch.object(main, "_msal_app", return_value=msal_app):
+            with self.assertRaises(HTTPException) as error:
+                main.callback(request)
+        self.assertEqual(error.exception.status_code, 400)
+        self.assertNotIn("private data", error.exception.detail)
+        self.assertEqual(request.session, {})
+
+    def test_expired_session_clears_server_state(self):
+        main.TOKEN_CACHES["expired"] = Mock()
+        main.CONVERSATION_OWNERS["expired-conversation"] = ("expired", "agent")
+        request = SimpleNamespace(session={"sid": "expired", "signed_in": True, "account_id": "id"})
+        msal_app = Mock()
+        msal_app.get_accounts.return_value = [{"home_account_id": "id"}]
+        msal_app.acquire_token_silent.return_value = None
+        with patch.object(main, "_msal_app", return_value=msal_app):
+            with self.assertRaises(HTTPException):
+                main._access_token(request)
+        self.assertEqual(request.session, {})
+        self.assertNotIn("expired", main.TOKEN_CACHES)
+        self.assertNotIn("expired-conversation", main.CONVERSATION_OWNERS)
+
+    def test_chat_token_acquisition_runs_off_event_loop(self):
+        loop_thread = threading.get_ident()
+        token_threads = []
+        def token(_request):
+            token_threads.append(threading.get_ident())
+            return "token"
+        async def empty_start(_):
+            if False:
+                yield
+        request = SimpleNamespace(session={"sid": "test"})
+        with patch.object(main, "_access_token", side_effect=token), \
+             patch.object(main, "_client", return_value=SimpleNamespace(start_conversation=empty_start)):
+            with self.assertRaises(HTTPException):
+                asyncio.run(main.start_chat(request))
+        self.assertEqual(len(token_threads), 1)
+        self.assertNotEqual(token_threads[0], loop_thread)
 
     def test_suggested_action_preserves_payload(self):
         action = SimpleNamespace(title="Yes", type="imBack", value="approve", text=None, display_text=None)

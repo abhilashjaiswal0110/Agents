@@ -28,6 +28,9 @@ Run the local tests with `python -m unittest discover -s tests` and
 - Serve over HTTPS and set `COOKIE_SECURE=true`.
 - `TOKEN_CACHES` and `CONVERSATION_OWNERS` are in-memory; use a shared store (e.g. Redis) for multiple instances.
 - Conversations are bound to the signing-in session; do not share them across users.
+- Card rendering supports a subset of Adaptive Card elements and submit/open-URL actions.
+  If a submission's outcome is unknown, reload to start a new conversation rather than
+  retrying the same action.
 
 ## Known limitation: connected agents and Microsoft 365 data
 Calling a connected agent (e.g. a Work IQ based agent) *through* the orchestrator
